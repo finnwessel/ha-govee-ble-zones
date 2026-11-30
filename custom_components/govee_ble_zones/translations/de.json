@@ -1,0 +1,41 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Govee-Lampe einrichten",
+        "description": "Wähle die Govee H1771. Sie muss in Bluetooth-Reichweite sein und darf nicht mit der Govee-App verbunden sein.",
+        "data": {
+          "address": "Lampe",
+          "name": "Name"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "Govee-Lampe einrichten",
+        "description": "Govee-Lampe {name} hinzufügen?",
+        "data": {
+          "name": "Name"
+        }
+      }
+    },
+    "abort": {
+      "no_devices_found": "Keine Govee H1771 per Bluetooth gefunden. Schließe die Govee-App und halte die Lampe in Reichweite eines Bluetooth-Adapters oder -Proxys.",
+      "already_configured": "Diese Lampe ist bereits eingerichtet.",
+      "already_in_progress": "Die Einrichtung dieser Lampe läuft bereits."
+    }
+  },
+  "entity": {
+    "light": {
+      "all": { "name": "Gesamt" },
+      "wall_top": { "name": "Wand oben" },
+      "wall_middle": { "name": "Wand Mitte" },
+      "wall_bottom": { "name": "Wand unten" },
+      "night_light": { "name": "Nachtlicht" }
+    }
+  },
+  "exceptions": {
+    "communication_failed": {
+      "message": "Kommunikation mit der Lampe fehlgeschlagen: {error}"
+    }
+  }
+}

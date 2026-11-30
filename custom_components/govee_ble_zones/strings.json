@@ -1,0 +1,41 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Set up Govee lamp",
+        "description": "Choose the Govee H1771 lamp. It must be in Bluetooth range and not connected to the Govee app.",
+        "data": {
+          "address": "Lamp",
+          "name": "Name"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "Set up Govee lamp",
+        "description": "Add the Govee lamp {name}?",
+        "data": {
+          "name": "Name"
+        }
+      }
+    },
+    "abort": {
+      "no_devices_found": "No Govee H1771 found via Bluetooth. Close the Govee app and keep the lamp in range of a Bluetooth adapter or proxy.",
+      "already_configured": "This lamp is already set up.",
+      "already_in_progress": "Setup of this lamp is already in progress."
+    }
+  },
+  "entity": {
+    "light": {
+      "all": { "name": "All" },
+      "wall_top": { "name": "Wall top" },
+      "wall_middle": { "name": "Wall middle" },
+      "wall_bottom": { "name": "Wall bottom" },
+      "night_light": { "name": "Night light" }
+    }
+  },
+  "exceptions": {
+    "communication_failed": {
+      "message": "Communication with the lamp failed: {error}"
+    }
+  }
+}

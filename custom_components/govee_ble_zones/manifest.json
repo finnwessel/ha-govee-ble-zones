@@ -1,0 +1,19 @@
+{
+  "domain": "govee_ble_zones",
+  "name": "Govee BLE Zones",
+  "bluetooth": [
+    {
+      "local_name": "Govee_H1771_*",
+      "connectable": true
+    }
+  ],
+  "codeowners": ["@finnwessel"],
+  "config_flow": true,
+  "dependencies": ["bluetooth_adapters"],
+  "documentation": "https://github.com/finnwessel/ha-govee-ble-zones",
+  "integration_type": "device",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/finnwessel/ha-govee-ble-zones/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
