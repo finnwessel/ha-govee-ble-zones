@@ -16,7 +16,7 @@ from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 
-from . import protocol
+from . import gradient, protocol
 from .protocol import ALL_MASK, ZONE_MASK, ProtocolError, Session, Zone
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,6 +52,28 @@ class LampState:
     whole: ZoneState = field(default_factory=ZoneState)  # colour of "all", brightness unused
 
 
+@dataclass(frozen=True, slots=True)
+class AmbientCommand:
+    """A colour for the whole lamp: night light = colour, wall bars = gradient."""
+
+    power: bool
+    brightness: int | None = None  # overall brightness 1..255
+    rgb: tuple[int, int, int] | None = None
+    kelvin: int | None = None
+
+    def merged(self, new: AmbientCommand) -> AmbientCommand:
+        """Combine with a newer command that arrived in the meantime (latest wins)."""
+        if not new.power or not self.power:
+            return new
+        colour = new.rgb is not None or new.kelvin is not None
+        return AmbientCommand(
+            True,
+            new.brightness if new.brightness is not None else self.brightness,
+            new.rgb if colour else self.rgb,
+            new.kelvin if colour else self.kelvin,
+        )
+
+
 class GoveeH1771:
     """One lamp: connects on demand, keeps the link only while needed."""
 
@@ -70,6 +92,11 @@ class GoveeH1771:
         self._last_activity = 0.0
         self._seen = False
         self._listeners: list[CALLBACK_TYPE] = []
+        self.gradient_style = gradient.DEFAULT_STYLE
+        self.gradient_spread = gradient.DEFAULT_SPREAD
+        self._ambient_pending: AmbientCommand | None = None
+        self._ambient_task: asyncio.Task | None = None
+        self._last_ambient: AmbientCommand | None = None
 
     # ------------------------------------------------------------------ availability
 
@@ -398,3 +425,69 @@ class GoveeH1771:
 
     async def async_turn_off_all(self) -> None:
         await self._run((protocol.cmd_power(False), lambda: setattr(self.state, "power", False)))
+
+    # ------------------------------------------------------------------ ambilight
+
+    @callback
+    def async_ambient(self, command: AmbientCommand) -> None:
+        """Take a colour for the whole lamp; commands arriving during sending are merged."""
+        self._ambient_pending = (
+            command if self._ambient_pending is None else self._ambient_pending.merged(command)
+        )
+        if self._ambient_task is None or self._ambient_task.done():
+            self._ambient_task = self.hass.async_create_task(self._ambient_loop())
+
+    async def _ambient_loop(self) -> None:
+        while self._ambient_pending is not None:
+            command, self._ambient_pending = self._ambient_pending, None
+            try:
+                await self._apply_ambient(command)
+            except GoveeError as err:
+                _LOGGER.warning("%s: ambilight command failed: %s", self.address, err)
+
+    async def _apply_ambient(self, command: AmbientCommand) -> None:
+        if not command.power:
+            await self.async_turn_off_all()
+            return
+        steps: list[tuple[bytes, Callable[[], None]]] = []
+        if self.state.power is not True:
+            steps.append((protocol.cmd_power(True), lambda: setattr(self.state, "power", True)))
+        if command.brightness is not None:
+            percent = max(1, round(command.brightness / 255 * 100))
+            steps.append(
+                (
+                    protocol.cmd_brightness(percent),
+                    lambda: setattr(self.state, "brightness", percent),
+                )
+            )
+        if command.rgb is not None or command.kelvin is not None:
+            self._last_ambient = AmbientCommand(True, None, command.rgb, command.kelvin)
+            style, spread = self.gradient_style, self.gradient_spread
+            if command.kelvin is not None:
+                colours = [(None, k) for k in gradient.wall_kelvin(style, command.kelvin, spread)]
+                night = (None, command.kelvin)
+            else:
+                colours = [(c, None) for c in gradient.wall_colors(style, command.rgb, spread)]
+                night = (command.rgb, None)
+            walls = (Zone.WALL_TOP, Zone.WALL_MIDDLE, Zone.WALL_BOTTOM)
+            groups: dict[tuple, list[Zone]] = {}
+            for zone, colour in zip((Zone.NIGHT_LIGHT, *walls), (night, *colours), strict=True):
+                groups.setdefault(colour, []).append(zone)  # equal colours share one command
+            for (rgb, kelvin), zones in groups.items():
+                mask = 0
+                for zone in zones:
+                    mask |= ZONE_MASK[zone]
+
+                def update(zones=zones, rgb=rgb, kelvin=kelvin) -> None:
+                    for zone in zones:
+                        self._set_color(self.state.zones[zone], rgb, kelvin)
+
+                steps.append((self._color_frame(rgb, kelvin, mask), update))
+        await self._run(*steps)
+
+    @callback
+    def async_reapply_gradient(self) -> None:
+        """Show a changed gradient style or strength right away (only after an ambilight colour)."""
+        last = self._last_ambient
+        if last is not None and self.state.power:
+            self.async_ambient(last)

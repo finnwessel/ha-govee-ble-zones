@@ -26,11 +26,40 @@
   },
   "entity": {
     "light": {
-      "all": { "name": "All" },
-      "wall_top": { "name": "Wall top" },
-      "wall_middle": { "name": "Wall middle" },
-      "wall_bottom": { "name": "Wall bottom" },
-      "night_light": { "name": "Night light" }
+      "all": {
+        "name": "All"
+      },
+      "wall_top": {
+        "name": "Wall top"
+      },
+      "wall_middle": {
+        "name": "Wall middle"
+      },
+      "wall_bottom": {
+        "name": "Wall bottom"
+      },
+      "night_light": {
+        "name": "Night light"
+      },
+      "ambilight": {
+        "name": "Ambilight"
+      }
+    },
+    "select": {
+      "gradient_style": {
+        "name": "Gradient",
+        "state": {
+          "sky": "Sky and ground",
+          "analog": "Analogous",
+          "tint": "Tint steps",
+          "flat": "Flat"
+        }
+      }
+    },
+    "number": {
+      "gradient_spread": {
+        "name": "Gradient strength"
+      }
     }
   },
   "exceptions": {

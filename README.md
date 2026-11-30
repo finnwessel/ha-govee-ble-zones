@@ -20,6 +20,24 @@ Pro Lampe eine `light`-Entität je Zone plus eine für die ganze Lampe. Beispiel
 - **Gesamt:** Ein/Aus der Lampe, Gesamthelligkeit und eine Farbe oder Farbtemperatur für alle Zonen. Die Zonenhelligkeit ist relativ dazu.
 - Die IDs sind englisch, die Namen in der Oberfläche deutsch (oder englisch, je nach Sprache).
 
+
+## Ambilight: Farbe am Nachtlicht, Verlauf an der Wand
+
+Das Licht `light.<name>_ambilight` nimmt eine Farbe wie jede andere Lampe, zum Beispiel von einem Ambilight, dem diese Lampe folgt (siehe [Ambilight Follow](https://github.com/finnwessel/ha-ambilight-follow)):
+
+- **Nachtlicht:** genau die Farbe.
+- **Wand (oben, Mitte, unten):** ein passender Verlauf, der aus der Farbe berechnet wird. Die Mitte behält die Farbe.
+- **Helligkeit und Ein/Aus:** gelten für die ganze Lampe.
+- Bei einem **Weißton** läuft der Verlauf in Kelvin: oben kühler, unten wärmer.
+- Schnelle Änderungen (Fades, gezogene Regler) werden auf den letzten Wert zusammengefasst und in einer Bluetooth-Verbindung gesendet.
+
+Zwei Einstellungen am Gerät bestimmen den Verlauf, eine Änderung wird sofort angewendet:
+
+| Entität | Werte |
+|---|---|
+| `select.<name>_gradient` | **Himmel und Boden** (oben Richtung Violett, unten Richtung Bernstein), **Analog** (benachbarte Farbtöne), **Abstufung** (derselbe Farbton, oben heller, unten tiefer), **Gleich** (alle Zonen wie das Nachtlicht) |
+| `number.<name>_gradient_strength` | 0–60. 0 = alle Wand-Zonen wie das Nachtlicht |
+
 ## Wie die Verbindung funktioniert
 
 - Die Integration verbindet sich **nur bei Bedarf** und gibt die Lampe nach etwa 30 s ohne Befehl wieder frei. Danach kann die Govee-App sie wieder nutzen. Die Lampe erlaubt nur **eine** Bluetooth-Verbindung gleichzeitig: Solange die App verbunden ist, sind die Entitäten nicht erreichbar.

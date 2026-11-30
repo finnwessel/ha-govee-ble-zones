@@ -26,11 +26,40 @@
   },
   "entity": {
     "light": {
-      "all": { "name": "Gesamt" },
-      "wall_top": { "name": "Wand oben" },
-      "wall_middle": { "name": "Wand Mitte" },
-      "wall_bottom": { "name": "Wand unten" },
-      "night_light": { "name": "Nachtlicht" }
+      "all": {
+        "name": "Gesamt"
+      },
+      "wall_top": {
+        "name": "Wand oben"
+      },
+      "wall_middle": {
+        "name": "Wand Mitte"
+      },
+      "wall_bottom": {
+        "name": "Wand unten"
+      },
+      "night_light": {
+        "name": "Nachtlicht"
+      },
+      "ambilight": {
+        "name": "Ambilight"
+      }
+    },
+    "select": {
+      "gradient_style": {
+        "name": "Verlauf",
+        "state": {
+          "sky": "Himmel und Boden",
+          "analog": "Analog",
+          "tint": "Abstufung",
+          "flat": "Gleich"
+        }
+      }
+    },
+    "number": {
+      "gradient_spread": {
+        "name": "Verlaufsstärke"
+      }
     }
   },
   "exceptions": {

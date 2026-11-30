@@ -7,6 +7,7 @@ from typing import Any
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_HS_COLOR,
     ATTR_RGB_COLOR,
     ColorMode,
     LightEntity,
@@ -15,10 +16,11 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import color as color_util
 
 from . import GoveeConfigEntry
 from .const import DOMAIN
-from .device import GoveeError, GoveeH1771, ZoneState
+from .device import AmbientCommand, GoveeError, GoveeH1771, ZoneState
 from .protocol import KELVIN_MAX, KELVIN_MIN, SKU, Zone
 
 PARALLEL_UPDATES = 1
@@ -36,7 +38,10 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: GoveeConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     device = entry.runtime_data
-    async_add_entities([GoveeAllLight(device)] + [GoveeZoneLight(device, zone) for zone in Zone])
+    async_add_entities(
+        [GoveeAllLight(device), GoveeAmbilight(device)]
+        + [GoveeZoneLight(device, zone) for zone in Zone]
+    )
 
 
 class _GoveeLight(LightEntity):
@@ -168,3 +173,54 @@ class GoveeAllLight(_GoveeLight):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._guard(self._device.async_turn_off_all())
+
+
+class GoveeAmbilight(_GoveeLight):
+    """Takes one colour like any lamp: night light = colour, wall bars = gradient from it.
+
+    Made to be a follower of a room's ambilight: the gradient style and strength are set with the
+    select and number entities of this lamp.
+    """
+
+    _attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.HS}
+
+    def __init__(self, device: GoveeH1771) -> None:
+        super().__init__(device, "ambilight")
+
+    @property
+    def _color_state(self) -> ZoneState:
+        return self._device.state.zones[Zone.NIGHT_LIGHT]
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._device.state.power
+
+    @property
+    def brightness(self) -> int:
+        return _to_brightness(self._device.state.brightness)
+
+    @property
+    def color_mode(self) -> ColorMode:
+        return ColorMode.COLOR_TEMP if self._color_state.kelvin else ColorMode.HS
+
+    @property
+    def hs_color(self) -> tuple[float, float] | None:
+        st = self._color_state
+        return None if st.kelvin else color_util.color_RGB_to_hs(*st.rgb)
+
+    @property
+    def rgb_color(self) -> None:
+        return None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        rgb = kelvin = None
+        if ATTR_HS_COLOR in kwargs:
+            rgb = tuple(int(c) for c in color_util.color_hs_to_RGB(*kwargs[ATTR_HS_COLOR]))
+        elif ATTR_RGB_COLOR in kwargs:
+            rgb = tuple(kwargs[ATTR_RGB_COLOR])
+        elif ATTR_COLOR_TEMP_KELVIN in kwargs:
+            kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+        self._device.async_ambient(AmbientCommand(True, kwargs.get(ATTR_BRIGHTNESS), rgb, kelvin))
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self._device.async_ambient(AmbientCommand(False))

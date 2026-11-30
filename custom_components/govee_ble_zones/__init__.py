@@ -9,9 +9,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, CONF_NAME, Platform
 from homeassistant.core import HomeAssistant
 
+from . import gradient
 from .device import GoveeH1771
 
-PLATFORMS = [Platform.LIGHT]
+PLATFORMS = [Platform.LIGHT, Platform.SELECT, Platform.NUMBER]
 
 type GoveeConfigEntry = ConfigEntry[GoveeH1771]
 
@@ -20,6 +21,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: GoveeConfigEntry) -> boo
     address = entry.data[CONF_ADDRESS]
     device = GoveeH1771(hass, address, entry.data.get(CONF_NAME) or entry.title)
     entry.runtime_data = device
+    device.gradient_style = entry.options.get("gradient_style", gradient.DEFAULT_STYLE)
+    device.gradient_spread = int(entry.options.get("gradient_spread", gradient.DEFAULT_SPREAD))
 
     matcher = BluetoothCallbackMatcher(address=address, connectable=True)
     entry.async_on_unload(
