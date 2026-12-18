@@ -19,6 +19,15 @@ def _enable_custom_integrations(enable_custom_integrations):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _short_delays(monkeypatch):
+    from custom_components.govee_ble_zones import device
+
+    monkeypatch.setattr(device, "VERIFY_DELAY", 0.01)
+    monkeypatch.setattr(device, "RETRY_DELAY", 0.01)
+    monkeypatch.setattr(device, "ACK_TIMEOUT", 0.05)
+
+
 @pytest.fixture
 def lamp() -> FakeLamp:
     return FakeLamp()

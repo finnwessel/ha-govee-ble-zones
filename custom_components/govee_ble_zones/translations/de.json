@@ -61,10 +61,5 @@
         "name": "Verlaufsstärke"
       }
     }
-  },
-  "exceptions": {
-    "communication_failed": {
-      "message": "Kommunikation mit der Lampe fehlgeschlagen: {error}"
-    }
   }
 }

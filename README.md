@@ -29,7 +29,6 @@ Das Licht `light.<name>_ambilight` nimmt eine Farbe wie jede andere Lampe, zum B
 - **Wand (oben, Mitte, unten):** ein passender Verlauf, der aus der Farbe berechnet wird. Die Mitte behält die Farbe.
 - **Helligkeit und Ein/Aus:** gelten für die ganze Lampe.
 - Bei einem **Weißton** läuft der Verlauf in Kelvin: oben kühler, unten wärmer.
-- Schnelle Änderungen (Fades, gezogene Regler) werden auf den letzten Wert zusammengefasst und in einer Bluetooth-Verbindung gesendet.
 
 Zwei Einstellungen am Gerät bestimmen den Verlauf, eine Änderung wird sofort angewendet:
 
@@ -41,6 +40,8 @@ Zwei Einstellungen am Gerät bestimmen den Verlauf, eine Änderung wird sofort a
 ## Wie die Verbindung funktioniert
 
 - Die Integration verbindet sich **nur bei Bedarf** und gibt die Lampe nach etwa 30 s ohne Befehl wieder frei. Danach kann die Govee-App sie wieder nutzen. Die Lampe erlaubt nur **eine** Bluetooth-Verbindung gleichzeitig: Solange die App verbunden ist, sind die Entitäten nicht erreichbar.
+- **Befehle kommen sicher an:** Ein Befehl ändert zuerst den gewünschten Zustand, die Entität zeigt ihn sofort. Im Hintergrund wird gesendet, was sich von der Lampe unterscheidet. Nach einer halben Sekunde ohne neue Befehle liest die Integration die Lampe zurück und sendet erneut, was nicht angekommen ist. Schnelle Wechsel (An/Aus, Fades, gezogene Regler) enden so immer im zuletzt gewünschten Zustand, auch wenn die Lampe einzelne Befehle verschluckt. Zwischenwerte werden dabei übersprungen.
+- Gelingt das nach drei Versuchen nicht, steht eine Warnung im Log, und die Entitäten zeigen den echten Zustand der Lampe. Ein Dienstaufruf meldet Bluetooth-Fehler deshalb nicht selbst, er kehrt sofort zurück.
 - Beim Verbinden wird der Zustand (An/Aus, Helligkeit, Zonenfarben) aus der Lampe gelesen. Änderungen über die App oder andere Wege zwischen zwei Verbindungen werden erst beim nächsten Verbinden sichtbar.
 - Bluetooth läuft über den Home-Assistant-Bluetooth-Stack, also auch über ESPHome-Bluetooth-Proxys. Das Protokoll ist verschlüsselt (AES-GCM), siehe [docs/PROTOCOL.md](docs/PROTOCOL.md).
 

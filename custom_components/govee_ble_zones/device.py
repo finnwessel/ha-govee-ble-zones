@@ -17,7 +17,7 @@ from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 
 from . import gradient, protocol
-from .protocol import ALL_MASK, ZONE_MASK, ProtocolError, Session, Zone
+from .protocol import ZONE_MASK, ProtocolError, Session, Zone
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,7 +25,11 @@ KEEPALIVE_INTERVAL = 2.0
 IDLE_DISCONNECT = 30.0
 HANDSHAKE_TIMEOUT = 5.0
 ACK_TIMEOUT = 3.0
+VERIFY_DELAY = 0.5  # quiet time after sending before the lamp state is read back
+RETRY_DELAY = 1.0  # pause after a failed attempt before reconnecting
+MAX_SYNC_ROUNDS = 3  # send-and-verify attempts for one target state before giving up
 DEFAULT_RGB = (255, 174, 84)  # warm white, shown before the first status read
+BLACK = (0, 0, 0)
 
 
 class GoveeError(Exception):
@@ -34,17 +38,22 @@ class GoveeError(Exception):
 
 @dataclass
 class ZoneState:
-    """Optimistic state of one zone (or of the whole lamp)."""
+    """State of one zone (or the colour of the whole lamp)."""
 
     brightness: int = 100  # percent
     rgb: tuple[int, int, int] = DEFAULT_RGB
     kelvin: int | None = None  # set when the zone is in colour temperature mode
     lit: bool = True  # False: zone is dark (black), colour remembered for turning on
 
+    @property
+    def shown_rgb(self) -> tuple[int, int, int]:
+        """The colour the segment actually shows."""
+        return self.rgb if self.lit else BLACK
+
 
 @dataclass
 class LampState:
-    """State of the lamp as far as it is known."""
+    """State of the lamp: either the target or what the lamp reported."""
 
     power: bool | None = None
     brightness: int = 100  # overall brightness, percent
@@ -61,27 +70,28 @@ class AmbientCommand:
     rgb: tuple[int, int, int] | None = None
     kelvin: int | None = None
 
-    def merged(self, new: AmbientCommand) -> AmbientCommand:
-        """Combine with a newer command that arrived in the meantime (latest wins)."""
-        if not new.power or not self.power:
-            return new
-        colour = new.rgb is not None or new.kelvin is not None
-        return AmbientCommand(
-            True,
-            new.brightness if new.brightness is not None else self.brightness,
-            new.rgb if colour else self.rgb,
-            new.kelvin if colour else self.kelvin,
-        )
+
+def _mask_of(zones: list[Zone]) -> int:
+    mask = 0
+    for zone in zones:
+        mask |= ZONE_MASK[zone]
+    return mask
 
 
 class GoveeH1771:
-    """One lamp: connects on demand, keeps the link only while needed."""
+    """One lamp: connects on demand, keeps the link only while needed.
+
+    Commands only change the target state (``self.state``). One background task sends what differs
+    from the lamp, reads the lamp back after a short quiet time and sends again what it did not
+    take. Fast changes therefore end in the last requested state, even if the lamp drops a command.
+    """
 
     def __init__(self, hass: HomeAssistant, address: str, name: str) -> None:
         self.hass = hass
         self.address = address
         self.name = name
-        self.state = LampState()
+        self.state = LampState()  # target state, shown in Home Assistant
+        self._lamp: LampState | None = None  # what the lamp shows; None = unknown
         self._client: BleakClient | None = None
         self._session: Session | None = None
         self._client_iv_key = b""
@@ -94,8 +104,8 @@ class GoveeH1771:
         self._listeners: list[CALLBACK_TYPE] = []
         self.gradient_style = gradient.DEFAULT_STYLE
         self.gradient_spread = gradient.DEFAULT_SPREAD
-        self._ambient_pending: AmbientCommand | None = None
-        self._ambient_task: asyncio.Task | None = None
+        self._sync_task: asyncio.Task | None = None
+        self._target_version = 0
         self._last_ambient: AmbientCommand | None = None
 
     # ------------------------------------------------------------------ availability
@@ -148,6 +158,7 @@ class GoveeH1771:
         return bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
 
     async def _ensure_connected(self) -> None:
+        """Connect if needed; a new connection reads the lamp state."""
         if self.connected:
             self._last_activity = time.monotonic()
             return
@@ -188,13 +199,20 @@ class GoveeH1771:
         self._keepalive_task = self.hass.async_create_background_task(
             self._keepalive_loop(), f"govee_ble_zones keepalive {self.address}"
         )
-        await self._read_status()
+        try:
+            self._lamp = await self._read_status()
+        except GoveeError:
+            await self._disconnect()
+            raise
+        if not self._syncing:  # nothing requested: show what the lamp does
+            self._adopt(self._lamp)
         self._notify()
 
     @callback
     def _on_disconnected(self, _client: BleakClient) -> None:
         _LOGGER.debug("%s: disconnected", self.address)
         self._session = None
+        self._lamp = None
         self._fail_waiters()
         if self._keepalive_task:
             self._keepalive_task.cancel()
@@ -209,6 +227,7 @@ class GoveeH1771:
 
     async def _disconnect(self) -> None:
         client, self._client, self._session = self._client, None, None
+        self._lamp = None  # may change while we are away (Govee app, button)
         task, self._keepalive_task = self._keepalive_task, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
@@ -225,6 +244,8 @@ class GoveeH1771:
             _LOGGER.debug("%s: refresh failed: %s", self.address, err)
 
     async def async_shutdown(self) -> None:
+        if self._sync_task is not None:
+            self._sync_task.cancel()
         async with self._lock:
             await self._disconnect()
 
@@ -239,8 +260,11 @@ class GoveeH1771:
                             await self._disconnect()
                             self._notify()
                     return
-                if not self._lock.locked() and self.connected:
-                    await self._write(protocol.KEEPALIVE)
+                if self._lock.locked():
+                    continue
+                async with self._lock:  # never interleave with a command or a status read
+                    if self.connected:
+                        await self._write(protocol.KEEPALIVE)
         except (GoveeError, asyncio.CancelledError):
             return
 
@@ -264,7 +288,11 @@ class GoveeH1771:
     def _handle_frame(self, frame: bytes) -> None:
         if frame[0] == protocol.HDR_PUSH:
             power = protocol.parse_power(frame)
-            if power is not None and power != self.state.power:
+            if power is None:
+                return
+            if self._lamp is not None:
+                self._lamp.power = power
+            if not self._syncing and power != self.state.power:  # e.g. the button on the lamp
                 self.state.power = power
                 self._notify()
             return
@@ -283,7 +311,11 @@ class GoveeH1771:
             raise GoveeError(f"Write failed: {err}") from err
 
     async def _request(self, frame: bytes) -> bytes:
-        """Send a frame and wait for the reply with the same header and command byte."""
+        """Send a frame and wait for the reply with the same header and command byte.
+
+        After a timeout the caller must reconnect: a late reply would otherwise be taken for the
+        reply to the next request with the same header and command byte.
+        """
         key = (frame[0], frame[1])
         waiter: asyncio.Future[bytes] = self.hass.loop.create_future()
         self._waiters[key] = waiter
@@ -302,42 +334,158 @@ class GoveeH1771:
             raise GoveeError(f"Lamp rejected command {frame[:4].hex()}")
         self._last_activity = time.monotonic()
 
-    async def _read_status(self) -> None:
-        """Read power, brightness and the zones from the lamp (best effort)."""
-        try:
-            power = protocol.parse_power(await self._request(protocol.QUERY_POWER))
-            if power is not None:
-                self.state.power = power
-            bri = protocol.parse_brightness(await self._request(protocol.QUERY_BRIGHTNESS))
-            if bri is not None:
-                self.state.brightness = max(1, bri)
-            kelvin = protocol.parse_kelvin(await self._request(protocol.QUERY_KELVIN))
-            segments = protocol.parse_segments(await self._request(protocol.QUERY_SEGMENTS))
-        except GoveeError as err:
-            _LOGGER.debug("%s: status read failed: %s", self.address, err)
-            return
-        if not segments:
-            return
+    async def _read_status(self) -> LampState:
+        """Read power, brightness and the zones from the lamp."""
+        power = protocol.parse_power(await self._request(protocol.QUERY_POWER))
+        bri = protocol.parse_brightness(await self._request(protocol.QUERY_BRIGHTNESS))
+        kelvin = protocol.parse_kelvin(await self._request(protocol.QUERY_KELVIN))
+        segments = protocol.parse_segments(await self._request(protocol.QUERY_SEGMENTS))
+        if power is None or bri is None or not segments:
+            raise GoveeError("Unexpected status reply from lamp")
+        lamp = LampState(power=power, brightness=max(1, bri))
         for zone, (brightness, rgb) in segments.items():
-            st = self.state.zones[zone]
+            st = lamp.zones[zone]
             st.brightness = max(1, brightness)
-            st.lit = rgb != (0, 0, 0)
-            if st.lit:
-                st.kelvin = kelvin if kelvin and rgb == protocol.kelvin_to_rgb(kelvin) else None
-                st.rgb = rgb
-        lit = [st for st in self.state.zones.values() if st.lit]
+            st.rgb = rgb
+            st.lit = rgb != BLACK
+            if st.lit and kelvin and rgb == protocol.kelvin_to_rgb(kelvin):
+                st.kelvin = kelvin
+        return lamp
+
+    def _adopt(self, lamp: LampState) -> None:
+        """Make the target what the lamp shows; dark zones keep their remembered colour."""
+        target = self.state
+        target.power = lamp.power
+        target.brightness = lamp.brightness
+        for zone, actual in lamp.zones.items():
+            st = target.zones[zone]
+            st.brightness, st.lit = actual.brightness, actual.lit
+            if not actual.lit:
+                continue
+            if actual.rgb != st.rgb:
+                st.rgb, st.kelvin = actual.rgb, actual.kelvin
+            elif st.kelvin is None:
+                st.kelvin = actual.kelvin
+        lit = [st for st in target.zones.values() if st.lit]
         if lit and all((s.rgb, s.kelvin) == (lit[0].rgb, lit[0].kelvin) for s in lit):
-            self.state.whole.rgb, self.state.whole.kelvin = lit[0].rgb, lit[0].kelvin
+            target.whole.rgb, target.whole.kelvin = lit[0].rgb, lit[0].kelvin
 
-    # ------------------------------------------------------------------ commands
+    # ------------------------------------------------------------------ sync
 
-    async def _run(self, *frames_and_updates: tuple[bytes, Callable[[], None]]) -> None:
+    @property
+    def _syncing(self) -> bool:
+        return self._sync_task is not None and not self._sync_task.done()
+
+    @callback
+    def _request_sync(self) -> None:
+        """The target changed: show it and bring the lamp there in the background."""
+        self._target_version += 1
+        self._notify()
+        if not self._syncing:
+            self._sync_task = self.hass.async_create_task(
+                self._sync_loop(), f"govee_ble_zones sync {self.address}"
+            )
+
+    def _color_frame(self, rgb, kelvin, mask: int) -> bytes:
+        if kelvin is not None:
+            return protocol.cmd_color_temp(kelvin, mask)
+        return protocol.cmd_color(rgb, mask)
+
+    def _plan(self, lamp: LampState) -> list[tuple[bytes, Callable[[], None]]]:
+        """Frames that bring the lamp to the target, each with the update of ``lamp`` it causes."""
+        target = self.state
+        steps: list[tuple[bytes, Callable[[], None]]] = []
+        if target.power is None:
+            return steps
+        if target.power != lamp.power:
+            power = target.power
+            steps.append((protocol.cmd_power(power), lambda: setattr(lamp, "power", power)))
+        if not target.power:
+            return steps
+        if target.brightness != lamp.brightness:
+            bri = target.brightness
+            steps.append((protocol.cmd_brightness(bri), lambda: setattr(lamp, "brightness", bri)))
+
+        colours: dict[tuple, list[Zone]] = {}
+        brightnesses: dict[int, list[Zone]] = {}
+        for zone, st in target.zones.items():
+            actual = lamp.zones[zone]
+            if st.shown_rgb != actual.shown_rgb:
+                colour = (st.rgb, st.kelvin) if st.lit else (BLACK, None)
+                colours.setdefault(colour, []).append(zone)  # equal colours share one command
+            if st.lit and st.brightness != actual.brightness:
+                brightnesses.setdefault(st.brightness, []).append(zone)
+
+        for (rgb, kelvin), zones in colours.items():
+
+            def show_colour(zones=zones, rgb=rgb, kelvin=kelvin) -> None:
+                for zone in zones:
+                    self._set_color(lamp.zones[zone], rgb, kelvin)
+                    lamp.zones[zone].lit = rgb != BLACK
+
+            steps.append((self._color_frame(rgb, kelvin, _mask_of(zones)), show_colour))
+        for bri, zones in brightnesses.items():
+
+            def show_brightness(zones=zones, bri=bri) -> None:
+                for zone in zones:
+                    lamp.zones[zone].brightness = bri
+
+            steps.append((protocol.cmd_segment_brightness(bri, _mask_of(zones)), show_brightness))
+        return steps
+
+    async def _send_target(self) -> None:
+        """Connect and send what differs, until the lamp (as far as we know) shows the target."""
         async with self._lock:
             await self._ensure_connected()
-            for frame, update in frames_and_updates:
-                await self._set(frame)
-                update()
-        self._notify()
+            lamp = self._lamp
+            if lamp is None:
+                raise GoveeError("Lamp state unknown")
+            while steps := self._plan(lamp):  # the target may move on while we send
+                for frame, update in steps:
+                    await self._set(frame)
+                    update()
+
+    async def _target_reached(self) -> bool:
+        """Read the lamp back and compare it with the target."""
+        async with self._lock:
+            if self.connected:
+                self._lamp = await self._read_status()
+            else:
+                await self._ensure_connected()  # reads the state itself
+            lamp = self._lamp
+        return lamp is not None and not self._plan(lamp)
+
+    async def _sync_loop(self) -> None:
+        rounds = 0
+        last_error = "lamp did not take the commands"
+        while rounds < MAX_SYNC_ROUNDS:
+            version = self._target_version
+            try:
+                await self._send_target()
+                await asyncio.sleep(VERIFY_DELAY)
+                if await self._target_reached():
+                    return
+                _LOGGER.debug("%s: lamp differs from the target, sending again", self.address)
+            except GoveeError as err:
+                last_error = str(err)
+                _LOGGER.debug("%s: sending failed: %s", self.address, err)
+                async with self._lock:
+                    await self._disconnect()  # a fresh session drops late replies
+                await asyncio.sleep(RETRY_DELAY)
+            # attempts only count while nothing new is requested
+            rounds = rounds + 1 if self._target_version == version else 0
+        _LOGGER.warning(
+            "%s: lamp did not reach the requested state after %d attempts (%s). "
+            "Check that it is in Bluetooth range and that the Govee app is closed",
+            self.address,
+            MAX_SYNC_ROUNDS,
+            last_error,
+        )
+        if self._lamp is not None:
+            self._adopt(self._lamp)
+            self._notify()
+
+    # ------------------------------------------------------------------ commands
 
     def _set_color(self, st: ZoneState, rgb, kelvin) -> None:
         if kelvin is not None:
@@ -346,12 +494,8 @@ class GoveeH1771:
             st.kelvin, st.rgb = None, rgb
         st.lit = True
 
-    def _color_frame(self, rgb, kelvin, mask: int) -> bytes:
-        if kelvin is not None:
-            return protocol.cmd_color_temp(kelvin, mask)
-        return protocol.cmd_color(rgb, mask)
-
-    async def async_turn_on_zone(
+    @callback
+    def async_turn_on_zone(
         self,
         zone: Zone,
         *,
@@ -361,41 +505,22 @@ class GoveeH1771:
     ) -> None:
         """Turn on one zone, optionally with colour and/or relative brightness (percent)."""
         st = self.state.zones[zone]
-        mask = ZONE_MASK[zone]
-        steps: list[tuple[bytes, Callable[[], None]]] = []
-        if self.state.power is not True:
-            steps.append((protocol.cmd_power(True), lambda: setattr(self.state, "power", True)))
+        self.state.power = True
         if rgb is not None or kelvin is not None:
-            steps.append(
-                (self._color_frame(rgb, kelvin, mask), lambda: self._set_color(st, rgb, kelvin))
-            )
-        elif not st.lit:  # restore the colour the zone had before it was turned off
-            steps.append(
-                (
-                    self._color_frame(st.rgb, st.kelvin, mask),
-                    lambda: setattr(st, "lit", True),
-                )
-            )
+            self._set_color(st, rgb, kelvin)
+        st.lit = True  # without a colour: the colour the zone had before it was turned off
         if brightness is not None:
-            steps.append(
-                (
-                    protocol.cmd_segment_brightness(brightness, mask),
-                    lambda: setattr(st, "brightness", brightness),
-                )
-            )
-        await self._run(*steps)
+            st.brightness = brightness
+        self._request_sync()
 
-    async def async_turn_off_zone(self, zone: Zone) -> None:
+    @callback
+    def async_turn_off_zone(self, zone: Zone) -> None:
         """Darken one zone (colour black); the colour is remembered."""
-        st = self.state.zones[zone]
-        await self._run(
-            (
-                protocol.cmd_color((0, 0, 0), ZONE_MASK[zone]),
-                lambda: setattr(st, "lit", False),
-            )
-        )
+        self.state.zones[zone].lit = False
+        self._request_sync()
 
-    async def async_turn_on_all(
+    @callback
+    def async_turn_on_all(
         self,
         *,
         rgb: tuple[int, int, int] | None = None,
@@ -403,87 +528,41 @@ class GoveeH1771:
         brightness: int | None = None,
     ) -> None:
         """Turn on the whole lamp, optionally with colour and/or overall brightness (percent)."""
-        steps: list[tuple[bytes, Callable[[], None]]] = []
-        if self.state.power is not True:
-            steps.append((protocol.cmd_power(True), lambda: setattr(self.state, "power", True)))
+        self.state.power = True
         if rgb is not None or kelvin is not None:
-
-            def update_colors() -> None:
-                self._set_color(self.state.whole, rgb, kelvin)
-                for zone_state in self.state.zones.values():
-                    self._set_color(zone_state, rgb, kelvin)
-
-            steps.append((self._color_frame(rgb, kelvin, ALL_MASK), update_colors))
+            self._set_color(self.state.whole, rgb, kelvin)
+            for zone_state in self.state.zones.values():
+                self._set_color(zone_state, rgb, kelvin)
         if brightness is not None:
-            steps.append(
-                (
-                    protocol.cmd_brightness(brightness),
-                    lambda: setattr(self.state, "brightness", brightness),
-                )
-            )
-        await self._run(*steps)
+            self.state.brightness = brightness
+        self._request_sync()
 
-    async def async_turn_off_all(self) -> None:
-        await self._run((protocol.cmd_power(False), lambda: setattr(self.state, "power", False)))
+    @callback
+    def async_turn_off_all(self) -> None:
+        self.state.power = False
+        self._request_sync()
 
     # ------------------------------------------------------------------ ambilight
 
     @callback
     def async_ambient(self, command: AmbientCommand) -> None:
-        """Take a colour for the whole lamp; commands arriving during sending are merged."""
-        self._ambient_pending = (
-            command if self._ambient_pending is None else self._ambient_pending.merged(command)
-        )
-        if self._ambient_task is None or self._ambient_task.done():
-            self._ambient_task = self.hass.async_create_task(self._ambient_loop())
-
-    async def _ambient_loop(self) -> None:
-        while self._ambient_pending is not None:
-            command, self._ambient_pending = self._ambient_pending, None
-            try:
-                await self._apply_ambient(command)
-            except GoveeError as err:
-                _LOGGER.warning("%s: ambilight command failed: %s", self.address, err)
-
-    async def _apply_ambient(self, command: AmbientCommand) -> None:
-        if not command.power:
-            await self.async_turn_off_all()
-            return
-        steps: list[tuple[bytes, Callable[[], None]]] = []
-        if self.state.power is not True:
-            steps.append((protocol.cmd_power(True), lambda: setattr(self.state, "power", True)))
-        if command.brightness is not None:
-            percent = max(1, round(command.brightness / 255 * 100))
-            steps.append(
-                (
-                    protocol.cmd_brightness(percent),
-                    lambda: setattr(self.state, "brightness", percent),
-                )
-            )
-        if command.rgb is not None or command.kelvin is not None:
+        """Take a colour for the whole lamp: night light = colour, wall bars = gradient."""
+        self.state.power = command.power
+        if command.power and command.brightness is not None:
+            self.state.brightness = max(1, round(command.brightness / 255 * 100))
+        if command.power and (command.rgb is not None or command.kelvin is not None):
             self._last_ambient = AmbientCommand(True, None, command.rgb, command.kelvin)
             style, spread = self.gradient_style, self.gradient_spread
             if command.kelvin is not None:
-                colours = [(None, k) for k in gradient.wall_kelvin(style, command.kelvin, spread)]
+                walls = [(None, k) for k in gradient.wall_kelvin(style, command.kelvin, spread)]
                 night = (None, command.kelvin)
             else:
-                colours = [(c, None) for c in gradient.wall_colors(style, command.rgb, spread)]
+                walls = [(c, None) for c in gradient.wall_colors(style, command.rgb, spread)]
                 night = (command.rgb, None)
-            walls = (Zone.WALL_TOP, Zone.WALL_MIDDLE, Zone.WALL_BOTTOM)
-            groups: dict[tuple, list[Zone]] = {}
-            for zone, colour in zip((Zone.NIGHT_LIGHT, *walls), (night, *colours), strict=True):
-                groups.setdefault(colour, []).append(zone)  # equal colours share one command
-            for (rgb, kelvin), zones in groups.items():
-                mask = 0
-                for zone in zones:
-                    mask |= ZONE_MASK[zone]
-
-                def update(zones=zones, rgb=rgb, kelvin=kelvin) -> None:
-                    for zone in zones:
-                        self._set_color(self.state.zones[zone], rgb, kelvin)
-
-                steps.append((self._color_frame(rgb, kelvin, mask), update))
-        await self._run(*steps)
+            zones = (Zone.NIGHT_LIGHT, Zone.WALL_TOP, Zone.WALL_MIDDLE, Zone.WALL_BOTTOM)
+            for zone, (rgb, kelvin) in zip(zones, (night, *walls), strict=True):
+                self._set_color(self.state.zones[zone], rgb, kelvin)
+        self._request_sync()
 
     @callback
     def async_reapply_gradient(self) -> None:

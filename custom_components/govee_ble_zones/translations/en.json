@@ -61,10 +61,5 @@
         "name": "Gradient strength"
       }
     }
-  },
-  "exceptions": {
-    "communication_failed": {
-      "message": "Communication with the lamp failed: {error}"
-    }
   }
 }

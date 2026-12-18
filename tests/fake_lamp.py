@@ -22,6 +22,8 @@ class FakeLamp:
         self.segments = [[100, (255, 174, 84)] for _ in range(4)]
         self.commands: list[bytes] = []  # decrypted non-keepalive frames from the host
         self.handshakes = 0
+        self.swallow_sets = 0  # next n set commands: acknowledged but not carried out
+        self.drop_sets = 0  # next n set commands: lost (no acknowledgement)
 
     # ----- transport
     def handle_write(self, data: bytes) -> list[bytes]:
@@ -31,6 +33,12 @@ class FakeLamp:
         if frame[:2] == bytes([p.HDR_GET, 0x00]):
             return [self._seal(frame)]
         self.commands.append(frame)
+        if frame[0] == p.HDR_SET and self.drop_sets:
+            self.drop_sets -= 1
+            return []
+        if frame[0] == p.HDR_SET and self.swallow_sets:
+            self.swallow_sets -= 1
+            return [self._seal(p.build_frame(frame[0], frame[1], bytes([0])))]
         return [self._seal(f) for f in self._process(frame)]
 
     def _handshake(self, data: bytes) -> bytes:

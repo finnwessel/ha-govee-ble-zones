@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import pytest
+import logging
+from unittest.mock import patch
+
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.govee_ble_zones import protocol as p
 from custom_components.govee_ble_zones.protocol import Zone
@@ -26,6 +27,14 @@ async def _setup(hass: HomeAssistant, entry) -> None:
 
 async def _call(hass, service, entity, **data):
     await hass.services.async_call("light", service, {"entity_id": entity, **data}, blocking=True)
+    await hass.async_block_till_done()  # the lamp is updated in the background
+
+
+def _call_soon(hass, service, entity, **data):
+    """Fire a call without waiting, like a fast automation or a dragged slider."""
+    hass.async_create_task(
+        hass.services.async_call("light", service, {"entity_id": entity, **data}, blocking=True)
+    )
 
 
 async def test_entities_and_initial_state_from_lamp(hass, entry, mock_ble, lamp):
@@ -121,20 +130,18 @@ async def test_connection_is_reused_and_closed_when_idle(hass, entry, mock_ble, 
     assert not device.connected
 
 
-async def test_lamp_out_of_range_raises_and_stays_unavailable(hass, entry, mock_ble, lamp):
+async def test_lamp_out_of_range_logs_a_warning(hass, entry, mock_ble, lamp, caplog):
     await _setup(hass, entry)
     device = entry.runtime_data
     await device._disconnect()
-    from unittest.mock import patch
 
-    with (
-        patch(
-            "custom_components.govee_ble_zones.device.bluetooth.async_ble_device_from_address",
-            return_value=None,
-        ),
-        pytest.raises(HomeAssistantError),
+    with patch(
+        "custom_components.govee_ble_zones.device.bluetooth.async_ble_device_from_address",
+        return_value=None,
     ):
         await _call(hass, "turn_on", TOP, rgb_color=(1, 2, 3))
+    assert "did not reach the requested state" in caplog.text
+    assert "not in Bluetooth range" in caplog.text
 
 
 async def test_idle_link_is_released_and_reopened(hass, entry, mock_ble, lamp, monkeypatch):
@@ -163,3 +170,59 @@ async def test_whole_light_color_follows_lamp_state(hass, entry, mock_ble, lamp)
         seg[:] = [100, (1, 2, 3)]
     await _setup(hass, entry)
     assert hass.states.get(ALL).attributes["rgb_color"] == (1, 2, 3)
+
+
+async def test_swallowed_command_is_sent_again(hass, entry, mock_ble, lamp):
+    await _setup(hass, entry)
+    lamp.swallow_sets = 1  # acknowledged, but the lamp keeps the old colour
+    await _call(hass, "turn_on", TOP, rgb_color=(255, 0, 0))
+    assert lamp.segment(Zone.WALL_TOP)[1] == (255, 0, 0)
+    colour_frames = [f for f in lamp.commands if f[:4].hex() == "33051501"]
+    assert len(colour_frames) == 2
+
+
+async def test_lost_command_is_sent_again_on_a_new_connection(hass, entry, mock_ble, lamp):
+    await _setup(hass, entry)
+    lamp.drop_sets = 1  # no acknowledgement at all
+    await _call(hass, "turn_off", ALL)
+    assert lamp.power is False
+    assert lamp.handshakes == 2  # a fresh session, so no late reply is mistaken for an ack
+    assert hass.states.get(ALL).state == STATE_OFF
+
+
+async def test_fast_on_off_ends_in_the_last_state(hass, entry, mock_ble, lamp):
+    await _setup(hass, entry)
+    lamp.swallow_sets = 2
+    for service in ("turn_off", "turn_on", "turn_off", "turn_on", "turn_off"):
+        _call_soon(hass, service, ALL)
+    await hass.async_block_till_done()
+    assert lamp.power is False
+    assert hass.states.get(ALL).state == STATE_OFF
+
+    for service in ("turn_on", "turn_off", "turn_on"):
+        _call_soon(hass, service, ALL)
+    await hass.async_block_till_done()
+    assert lamp.power is True
+    assert hass.states.get(ALL).state == STATE_ON
+
+
+async def test_fast_colour_changes_end_in_the_last_colour(hass, entry, mock_ble, lamp):
+    await _setup(hass, entry)
+    lamp.swallow_sets = 1
+    for rgb in ((255, 0, 0), (0, 255, 0), (0, 0, 255), (10, 20, 30)):
+        _call_soon(hass, "turn_on", NIGHT, rgb_color=rgb)
+    await hass.async_block_till_done()
+    assert lamp.segment(Zone.NIGHT_LIGHT)[1] == (10, 20, 30)
+    assert hass.states.get(NIGHT).attributes["rgb_color"] == (10, 20, 30)
+
+
+async def test_lamp_that_never_takes_a_command_shows_its_real_state(
+    hass, entry, mock_ble, lamp, caplog
+):
+    await _setup(hass, entry)
+    lamp.swallow_sets = 100
+    with caplog.at_level(logging.WARNING):
+        await _call(hass, "turn_on", TOP, rgb_color=(255, 0, 0))
+    assert "did not reach the requested state" in caplog.text
+    assert hass.states.get(TOP).attributes["rgb_color"] == tuple(lamp.segment(Zone.WALL_TOP)[1])
+    assert hass.states.get(TOP).attributes["rgb_color"] != (255, 0, 0)

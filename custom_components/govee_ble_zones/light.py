@@ -13,14 +13,13 @@ from homeassistant.components.light import (
     LightEntity,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import color as color_util
 
 from . import GoveeConfigEntry
 from .const import DOMAIN
-from .device import AmbientCommand, GoveeError, GoveeH1771, ZoneState
+from .device import AmbientCommand, GoveeH1771, ZoneState
 from .protocol import KELVIN_MAX, KELVIN_MIN, SKU, Zone
 
 PARALLEL_UPDATES = 1
@@ -98,16 +97,6 @@ class _GoveeLight(LightEntity):
             args["kelvin"] = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
         return args
 
-    async def _guard(self, coro) -> None:
-        try:
-            await coro
-        except GoveeError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="communication_failed",
-                translation_placeholders={"error": str(err)},
-            ) from err
-
 
 class GoveeZoneLight(_GoveeLight):
     """One zone: relative brightness and colour; "off" darkens the zone."""
@@ -132,16 +121,14 @@ class GoveeZoneLight(_GoveeLight):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         brightness = kwargs.get(ATTR_BRIGHTNESS)
-        await self._guard(
-            self._device.async_turn_on_zone(
-                self._zone,
-                brightness=_to_percent(brightness) if brightness is not None else None,
-                **self._color_args(kwargs),
-            )
+        self._device.async_turn_on_zone(
+            self._zone,
+            brightness=_to_percent(brightness) if brightness is not None else None,
+            **self._color_args(kwargs),
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._guard(self._device.async_turn_off_zone(self._zone))
+        self._device.async_turn_off_zone(self._zone)
 
 
 class GoveeAllLight(_GoveeLight):
@@ -164,15 +151,13 @@ class GoveeAllLight(_GoveeLight):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         brightness = kwargs.get(ATTR_BRIGHTNESS)
-        await self._guard(
-            self._device.async_turn_on_all(
-                brightness=_to_percent(brightness) if brightness is not None else None,
-                **self._color_args(kwargs),
-            )
+        self._device.async_turn_on_all(
+            brightness=_to_percent(brightness) if brightness is not None else None,
+            **self._color_args(kwargs),
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._guard(self._device.async_turn_off_all())
+        self._device.async_turn_off_all()
 
 
 class GoveeAmbilight(_GoveeLight):
